@@ -1,0 +1,58 @@
+# GridFlex AI scenario configuration.
+# Everything below is a SCENARIO ASSUMPTION (DR §3.5) - not measured ETA equipment.
+scenario_id: eta-demo-v1
+tenant_id: demo
+factory_id: eta-darmstadt
+timezone: Europe/Berlin
+interval_hours: 1.0
+
+site:
+  import_cap_kw: 260.0          # hard grid-import cap
+  cap_headroom_kw: 0.0          # subtract from cap at plan time to absorb forecast error
+  allow_export: false           # D-13: no export by default
+  peak_penalty_eur_per_kw: 0.0  # applied to max(0, peak - billing_peak_to_date_kw)
+  billing_peak_to_date_kw: 0.0
+
+flexible_loads:
+  - name: compressor_batch
+    power_kw: 40.0
+    duration_hours: 4
+    window_start_hour: 0        # local hour, inclusive
+    window_end_hour: 22         # local hour, exclusive; also the deadline
+    interruptible: false
+    baseline_start_hour: 6      # default unoptimised schedule (fixed shift start)
+  - name: thermal_storage_heating
+    power_kw: 25.0
+    duration_hours: 3
+    window_start_hour: 0
+    window_end_hour: 24
+    interruptible: true
+    baseline_start_hour: 8
+
+battery:
+  enabled: true
+  capacity_kwh: 200.0
+  p_charge_max_kw: 100.0
+  p_discharge_max_kw: 100.0
+  eta_charge: 0.95
+  eta_discharge: 0.95
+  soc_min_kwh: 20.0
+  soc_max_kwh: 190.0
+  soc_initial_kwh: 100.0
+  terminal_policy: at_least_initial   # D-17: at_least_initial | equal_initial | free
+  throughput_cost_eur_per_kwh: 0.02   # sensitivity range 0.01-0.05 (DR §5.1)
+
+price:
+  # Backtest-only assumption (D-15): SMARD history lacks publication timestamps.
+  assumed_publication_local_time: "12:57"
+  bidding_zone: DE-LU
+
+forecast:
+  origin_local_time: "10:00"
+  data_latency_hours: 0          # hours after interval end before a meter value is usable
+
+solver:
+  backend: SCIP
+  time_limit_s: 30
+  relative_mip_gap: 1.0e-6
+  num_threads: 1

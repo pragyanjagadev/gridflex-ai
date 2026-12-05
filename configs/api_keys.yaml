@@ -1,0 +1,4 @@
+# POC identity mapping: API key -> tenant/factory. Resolved server-side only (DR §6.1).
+dev-key-eta:
+  tenant_id: demo
+  factory_id: eta-darmstadt
