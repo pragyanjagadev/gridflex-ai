@@ -86,12 +86,12 @@ class ScheduleInterval(BaseModel):
     start_utc: datetime
     start_local: str
     price_eur_per_mwh: float
-    base_load_kw: float = Field(description="measured/forecast ETA main-board load")
+    base_load_kw: float = Field(description="measured/forecast ETA main-board NET load (negative = on-site generation surplus)")
     flexible_loads_kw: dict[str, float] = Field(description="scenario overlay loads (assumed)")
     battery_charge_kw: float
     battery_discharge_kw: float
     soc_end_kwh: float | None
-    grid_import_kw: float
+    grid_import_kw: float = Field(description="net grid position kW; negative = export")
 
 
 class CostBreakdown(BaseModel):

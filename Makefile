@@ -1,13 +1,15 @@
 PY=.venv/bin/python
-.PHONY: install test profile backtest api ui
+.PHONY: install data data-offline backtest test api ui
 install:
 	uv venv -p 3.12 .venv && uv pip install -p $(PY) -e ".[ui,agent,dev]"
+data:          ## download (checksum-verified) -> ingest -> profile -> train/test tables -> train models
+	$(PY) scripts/build_data.py
+data-offline:
+	$(PY) scripts/build_data.py --offline
+backtest:      ## rolling-origin backtest (complements the fixed holdout)
+	$(PY) scripts/backtest_demand.py
 test:
 	$(PY) -m pytest -q
-profile:
-	$(PY) scripts/phase0_profile.py --synthetic --write-clean
-backtest:
-	$(PY) scripts/backtest_demand.py
 api:
 	$(PY) -m uvicorn gridflex.api.main:app --app-dir src --reload --port 8000
 ui:

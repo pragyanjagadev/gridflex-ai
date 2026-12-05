@@ -123,21 +123,24 @@ def solve(inp: ProblemInputs, sc: ScenarioConfig) -> tuple[SolveStatus, Schedule
         pc = pd_ = [0.0] * n
         soc = None
 
-    # ---- grid balance, cap, export ----
-    grid_imp = [s.NumVar(0, cap, f"gi_{t}") for t in range(n)]
-    grid_exp = [s.NumVar(0, inf if sc.site.allow_export else 0, f"ge_{t}") for t in range(n)]
+    # ---- grid balance, cap, export (D-21) ----
+    # Base load is NET of on-site generation and can be negative (measured export). Without
+    # export permission, battery/flex may not push net export below the measured base export.
+    grid = []
     for t in range(n):
-        s.Add(grid_imp[t] - grid_exp[t] ==
-              float(inp.base_load_kw[t]) + sum(flex_expr[k][t] for k in flex_expr) + pc[t] - pd_[t])
+        lb = -inf if sc.site.allow_export else min(0.0, float(inp.base_load_kw[t]))
+        g = s.NumVar(lb, cap, f"grid_{t}")
+        s.Add(g == float(inp.base_load_kw[t]) + sum(flex_expr[k][t] for k in flex_expr) + pc[t] - pd_[t])
+        grid.append(g)
 
     # ---- objective ----
-    energy = sum(float(inp.price_eur_mwh[t]) * dt / 1000.0 * (grid_imp[t] - grid_exp[t]) for t in range(n))
+    energy = sum(float(inp.price_eur_mwh[t]) * dt / 1000.0 * grid[t] for t in range(n))  # spot net settlement
     obj = energy
     if sc.site.peak_penalty_eur_per_kw > 0:
         peak = s.NumVar(0, inf, "peak")
         excess = s.NumVar(0, inf, "peak_excess")
         for t in range(n):
-            s.Add(peak >= grid_imp[t])
+            s.Add(peak >= grid[t])
         s.Add(excess >= peak - sc.site.billing_peak_to_date_kw)
         obj += sc.site.peak_penalty_eur_per_kw * excess
     if b.enabled:
@@ -167,7 +170,7 @@ def solve(inp: ProblemInputs, sc: ScenarioConfig) -> tuple[SolveStatus, Schedule
     pc_v[pc_v < 1e-7] = 0.0
     pd_v[pd_v < 1e-7] = 0.0
     soc_v = np.array([val(x) for x in soc]) if soc is not None else None
-    grid_v = np.array([val(grid_imp[t]) - val(grid_exp[t]) for t in range(n)])
+    grid_v = np.array([val(g) for g in grid])
     total_flex = sum(flex_v.values(), np.zeros(n))
     costs = compute_costs(grid_v, inp.price_eur_mwh, total_flex, pc_v, pd_v, sc)
     return status, ScheduleResult(label="optimised", intervals=build_intervals(inp, flex_v, pc_v, pd_v, soc_v, grid_v),

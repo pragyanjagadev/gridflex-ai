@@ -9,11 +9,12 @@ import numpy as np
 import pandas as pd
 
 from gridflex.config import ScenarioConfig, Settings, load_scenario
-from gridflex.data.store import DataStore
-from gridflex.data.synthetic import synthetic_load, synthetic_prices
-from gridflex.forecasting.demand import GBMDirectModel, training_rows
+from gridflex.data.repository import DataNotLoadedError, Repository
+from gridflex.db import Database, to_db_ts
+from gridflex.forecasting.datasets import PRICE_FEATURE_VERSION
 from gridflex.forecasting.features import FEATURE_VERSION, build_features
-from gridflex.forecasting.price import PriceForecaster, latest_published_day
+from gridflex.forecasting.price import price_features
+from gridflex.forecasting.registry import load_active_model
 from gridflex.forecasting.price_mode import select_price_mode
 from gridflex.logging_setup import log_event
 from gridflex.optimisation.costing import compute_costs
@@ -25,126 +26,131 @@ from gridflex.state import RunStore
 from gridflex.timeutils import TZ, default_origin_for, delivery_day_intervals, ensure_utc
 
 
-def bootstrap_synthetic(store: DataStore) -> None:
-    store.write("load", synthetic_load(), Provenance(
-        source="gridflex.data.synthetic", dataset_kind="synthetic",
-        notes="SYNTHETIC development stand-in for ETA main-board load. Not real data."))
-    store.write("prices", synthetic_prices(), Provenance(
-        source="gridflex.data.synthetic", dataset_kind="synthetic",
-        notes="SYNTHETIC development stand-in for SMARD DE-LU day-ahead prices. Not market data."))
+class ModelNotTrainedError(RuntimeError):
+    pass
 
 
 class GridFlexService:
     def __init__(self, settings: Settings | None = None, scenario: ScenarioConfig | None = None):
         self.settings = settings or Settings.from_env()
         self.scenario = scenario or load_scenario(self.settings.scenario_path)
-        self.store = DataStore(self.settings.data_dir)
-        if not self.store.exists():
-            bootstrap_synthetic(self.store)
-        self.load = self.store.read("load")["load_kw"]
-        self.prices = self.store.read("prices")["price_eur_mwh"]
-        self.load_prov = self.store.provenance("load")
-        self.price_prov = self.store.provenance("prices")
-        self.runs = RunStore(self.settings.state_db)
-        self._rows: pd.DataFrame | None = None
-        self._models: dict = {}
+        sc = self.scenario
+        self.db = Database(self.settings.db_path)
+        self.repo = Repository(self.db)
+        self.load = self.repo.load_series(sc.tenant_id, sc.factory_id)       # raises DataNotLoadedError
+        self.prices = self.repo.price_series(sc.data.bidding_zone, "hourly_auction")
+        self.load_prov = self.repo.load_provenance(sc.tenant_id, sc.factory_id)
+        self.price_prov = self.repo.price_provenance(sc.data.bidding_zone)
+        self.runs = RunStore(self.db)
+        self._active: dict = {}
 
     # ---------- identity ----------
     def check_context(self, ctx: FactoryContext) -> None:
         if (ctx.tenant_id, ctx.factory_id) != (self.scenario.tenant_id, self.scenario.factory_id):
             raise PermissionError("factory not configured for this tenant")
 
+    # ---------- models ----------
+    def _model(self, target: str) -> dict:
+        if target not in self._active:
+            m = load_active_model(self.db, target, self.scenario.factory_id)
+            if m is None:
+                raise ModelNotTrainedError(f"no active {target} model; run `make data`")
+            self._active[target] = m
+        return self._active[target]
+
+    def _check_out_of_sample(self, delivery: date) -> None:
+        m = self._model("demand")
+        if str(delivery) < m["test_first"]:
+            raise ValueError(f"{delivery} is inside the training period (test starts {m['test_first']}); "
+                             "forecasts there would be in-sample")
+
     # ---------- data ----------
     def available_delivery_dates(self) -> list[date]:
-        loc = self.load.dropna().index.tz_convert(TZ)
-        days = sorted(set(loc.date))
-        return days[8:-1]  # need >=7 days of history; last day may be partial
+        """Out-of-sample delivery days: the test window of the active models."""
+        m = self._model("demand")
+        a, b = date.fromisoformat(m["test_first"]), date.fromisoformat(m["test_last"])
+        return [a + pd.Timedelta(days=i) for i in range((b - a).days + 1)]
 
     def data_summary(self) -> dict:
+        counts = {t: int(self.db.scalar(f"SELECT COUNT(*) FROM {t}")) for t in (
+            "load_observations", "price_observations", "demand_train", "demand_test", "demand_predictions",
+            "price_train", "price_test", "price_predictions", "optimisation_runs")}
+        flags = self.db.query("SELECT quality_flag, COUNT(*) n FROM load_observations GROUP BY quality_flag")
         return {"load_provenance": self.load_prov.model_dump(), "price_provenance": self.price_prov.model_dump(),
                 "load_start_utc": self.load.index.min().isoformat(), "load_end_utc": self.load.index.max().isoformat(),
-                "negative_price_hours": int((self.prices < 0).sum())}
+                "load_quality_flags": dict(zip(flags["quality_flag"], flags["n"].astype(int))),
+                "negative_load_hours": int((self.load < 0).sum()),
+                "negative_price_hours": int((self.prices < 0).sum()), "table_rows": counts,
+                "active_models": {t: {k: v for k, v in self._model(t).items() if k != "model"} for t in ("demand", "price")}}
+
+    def _persist_predictions(self, table: str, run_id: str, model: dict, fver: str, ctx: FactoryContext,
+                             delivery: date, origin: pd.Timestamp, targets: pd.DatetimeIndex, leads, yhat,
+                             actual: pd.Series) -> None:
+        self.db.insert_df(table, pd.DataFrame({
+            "run_id": run_id, "mode": "backtest", "tenant_id": ctx.tenant_id, "factory_id": ctx.factory_id,
+            "model_id": model["model_id"], "model_version": model["version"], "feature_version": fver,
+            "split_id": model["split_id"], "delivery_date": str(delivery), "origin_utc": to_db_ts(origin),
+            "target_utc": [to_db_ts(t) for t in targets], "target_local": targets.tz_convert(TZ).map(lambda t: t.isoformat()),
+            "lead_hours": list(leads), "yhat": list(yhat), "y_actual": actual.reindex(targets).to_numpy()}), replace=True)
 
     # ---------- demand ----------
-    def _training_rows(self) -> pd.DataFrame:
-        if self._rows is None:
-            days = sorted(set(self.load.index.tz_convert(TZ).date))[8:]
-            self._rows = training_rows(self.load, days, self.scenario.forecast.origin_local_time,
-                                       self.scenario.forecast.data_latency_hours).dropna(subset=["y"])
-        return self._rows
-
-    def _demand_model(self, origin: pd.Timestamp) -> GBMDirectModel:
-        key = ("demand", origin.normalize())
-        if key not in self._models:
-            rows = self._training_rows()
-            cutoff = origin - pd.Timedelta(hours=1 + self.scenario.forecast.data_latency_hours)
-            train = rows[rows.index < cutoff]
-            if len(train) < 24 * 28:
-                raise ValueError("insufficient training history before origin (need 28 days)")
-            self._models[key] = GBMDirectModel().fit(train)
-        return self._models[key]
-
     def demand_forecast(self, ctx: FactoryContext, delivery: date, origin: pd.Timestamp | None = None) -> DemandForecast:
         self.check_context(ctx)
+        self._check_out_of_sample(delivery)
         origin = ensure_utc(origin) if origin is not None else default_origin_for(delivery, self.scenario.forecast.origin_local_time)
         targets = delivery_day_intervals(delivery)
         if origin >= targets[0]:
             raise ValueError("forecast origin must precede delivery day")
         X = build_features(self.load, origin, targets, self.scenario.forecast.data_latency_hours)
-        model = self._demand_model(origin)
-        yhat = np.clip(model.predict(X), 0, None)
+        m = self._model("demand")
+        yhat = m["model"].predict(X)  # net load: negative values are legitimate (CHP surplus)
+        run_id = f"dem-{uuid.uuid4().hex[:10]}"
+        self._persist_predictions("demand_predictions", run_id, m, FEATURE_VERSION, ctx, delivery, origin, targets,
+                                  X["lead_hours"], yhat, self.load)
         loc = targets.tz_convert(TZ)
-        log_event("demand_forecast", tenant=ctx.tenant_id, factory=ctx.factory_id, origin=origin.isoformat(),
-                  delivery=str(delivery), model=model.version, data_hash=self.load_prov.data_hash)
+        log_event("demand_forecast", run_id=run_id, tenant=ctx.tenant_id, factory=ctx.factory_id, origin=origin.isoformat(),
+                  delivery=str(delivery), model=m["model_id"], data_hash=self.load_prov.data_hash)
         return DemandForecast(
             tenant_id=ctx.tenant_id, factory_id=ctx.factory_id, delivery_date=delivery,
             origin_utc=origin.to_pydatetime(), origin_local=origin.tz_convert(TZ).isoformat(),
-            model_version=model.version, feature_version=FEATURE_VERSION, provenance=self.load_prov,
+            model_version=f"{m['version']} ({m['model_id']})", feature_version=FEATURE_VERSION, provenance=self.load_prov,
             points=[ForecastPoint(target_start_utc=t.to_pydatetime(), target_start_local=l.isoformat(),
                                   lead_hours=float(X.loc[t, "lead_hours"]), value=round(float(v), 3))
                     for t, l, v in zip(targets, loc, yhat)])
 
     # ---------- price ----------
-    def _price_model(self, origin: pd.Timestamp) -> PriceForecaster:
-        key = ("price", origin.normalize())
-        if key not in self._models:
-            last = latest_published_day(origin, self.scenario.price.assumed_publication_local_time)
-            days = [d for d in sorted(set(self.prices.index.tz_convert(TZ).date)) if d <= last][8:]
-            pf = PriceForecaster(self.scenario.price.assumed_publication_local_time,
-                                 self.scenario.forecast.origin_local_time)
-            if len(days) >= 28:
-                pf.fit(self.prices.loc[: delivery_day_intervals(last)[-1]], days)
-            self._models[key] = pf
-        return self._models[key]
-
     def price_series(self, ctx: FactoryContext, delivery: date, decided_at: pd.Timestamp | None = None) -> PriceSeries:
         self.check_context(ctx)
-        decided_at = ensure_utc(decided_at) if decided_at is not None else default_origin_for(
-            delivery, self.scenario.forecast.origin_local_time)
+        self._check_out_of_sample(delivery)
+        sc = self.scenario
+        decided_at = ensure_utc(decided_at) if decided_at is not None else default_origin_for(delivery, sc.forecast.origin_local_time)
         targets = delivery_day_intervals(delivery)
         loc = targets.tz_convert(TZ)
-        mode, basis = select_price_mode(delivery, decided_at, self.prices, "backtest",
-                                        self.scenario.price.assumed_publication_local_time)
+        mode, basis = select_price_mode(delivery, decided_at, self.prices, "backtest", sc.price.assumed_publication_local_time)
 
-        def pts(vals) -> list[ForecastPoint]:
+        def pts(vals, ref) -> list[ForecastPoint]:
             return [ForecastPoint(target_start_utc=t.to_pydatetime(), target_start_local=l.isoformat(),
-                                  lead_hours=float((t - decided_at) / pd.Timedelta(hours=1)), value=round(float(v), 3))
+                                  lead_hours=float((t - ref) / pd.Timedelta(hours=1)), value=round(float(v), 3))
                     for t, l, v in zip(targets, loc, vals)]
 
-        # forecast is always produced from a pre-publication origin so it can be preserved/evaluated
-        fc_origin = min(decided_at, default_origin_for(delivery, self.scenario.forecast.origin_local_time))
-        pf = self._price_model(fc_origin)
-        fc = pf.predict(self.prices, delivery, fc_origin)
+        # forecast always issued from the pre-publication origin, persisted, and preserved after actuals arrive
+        fc_origin = min(decided_at, default_origin_for(delivery, sc.forecast.origin_local_time))
+        m = self._model("price")
+        X = price_features(self.prices, delivery, fc_origin, sc.price.assumed_publication_local_time)
+        fc = m["model"].predict(X)
+        self._persist_predictions("price_predictions", f"prc-{uuid.uuid4().hex[:10]}", m, PRICE_FEATURE_VERSION, ctx,
+                                  delivery, fc_origin, targets, [(t - fc_origin) / pd.Timedelta(hours=1) for t in targets],
+                                  fc, self.prices)
         common = dict(delivery_date=delivery, decided_at_utc=decided_at.to_pydatetime(), availability_basis=basis,
-                      bidding_zone=self.scenario.price.bidding_zone)
+                      bidding_zone=sc.price.bidding_zone)
         if mode == PriceMode.ACTUAL:
-            return PriceSeries(mode=mode, provenance=self.price_prov, points=pts(self.prices.reindex(targets)),
-                               preserved_forecast=pts(fc), model_version=pf.version, **common)
+            return PriceSeries(mode=mode, provenance=self.price_prov, points=pts(self.prices.reindex(targets), decided_at),
+                               preserved_forecast=pts(fc, fc_origin), model_version=m["version"], **common)
         if mode == PriceMode.FORECAST:
-            return PriceSeries(mode=mode, model_version=pf.version if pf.fitted else "naive-last-day",
+            return PriceSeries(mode=mode, model_version=f"{m['version']} ({m['model_id']})",
                                provenance=Provenance(source="gridflex.forecasting.price", dataset_kind="scenario",
                                                      notes=f"forecast from origin {fc_origin.isoformat()}"),
-                               points=pts(fc), **common)
+                               points=pts(fc, fc_origin), **common)
         return PriceSeries(mode=mode, provenance=self.price_prov, points=[], **common)
 
     # ---------- optimisation ----------
@@ -205,7 +211,7 @@ class GridFlexService:
         targets = delivery_day_intervals(r.delivery_date)
         al = self.load.reindex(targets).to_numpy(dtype=float)
         ap = self.prices.reindex(targets).to_numpy(dtype=float)
-        if np.isnan(al).any() or np.isnan(ap).any():
+        if np.isnan(al).any() or np.isnan(ap).any():  # e.g. the 25 h ETA gaps
             return {"available": False, "reason": "actual load or prices incomplete for delivery day"}
         out = {"available": True}
         for sched in (r.baseline, r.optimised):
@@ -216,7 +222,7 @@ class GridFlexService:
             c = compute_costs(grid, ap, flex, pc, pdis, self.scenario)
             out[sched.label] = c.model_dump() | {
                 "cap_violations": int((grid > self.scenario.site.import_cap_kw + 1e-6).sum()),
-                "export_hours": int((grid < -1e-6).sum())}
+                "added_export_hours": int((grid < np.minimum(0.0, al) - 1e-6).sum())}
         out["ex_post_savings_eur"] = round(out["baseline"]["total_eur"] - out["optimised"]["total_eur"], 4)
         out["planned_savings_eur"] = r.savings_eur
         return out
@@ -231,7 +237,8 @@ class GridFlexService:
               f"{'interruptible' if f.interruptible else 'contiguous'}, baseline start {f.baseline_start_hour}:00."
               for f in sc.flexible_loads],
             f"Grid import cap {sc.site.import_cap_kw} kW (planning headroom {sc.site.cap_headroom_kw} kW); "
-            f"export {'allowed' if sc.site.allow_export else 'not allowed'}.",
+            f"battery/flex-induced export {'allowed' if sc.site.allow_export else 'not allowed'}; measured base load is net "
+            "of on-site generation and may be negative; net position settled at day-ahead spot price.",
             f"Peak penalty {sc.site.peak_penalty_eur_per_kw} EUR/kW above {sc.site.billing_peak_to_date_kw} kW.",
         ]
         if sc.battery.enabled:
@@ -247,5 +254,13 @@ class GridFlexService:
 
 
 @lru_cache(maxsize=1)
-def get_service() -> GridFlexService:
+def _cached_service() -> GridFlexService:
     return GridFlexService()
+
+
+def get_service() -> GridFlexService:
+    try:
+        return _cached_service()
+    except (DataNotLoadedError, ModelNotTrainedError) as e:
+        from fastapi import HTTPException
+        raise HTTPException(503, f"{e}. Run `make data`.")

@@ -10,7 +10,7 @@ from gridflex.schemas import SolveStatus
 from gridflex.timeutils import delivery_day_intervals
 
 
-def _inputs(d=date(2024, 7, 14), price=None, load=100.0):
+def _inputs(d=date(2024, 7, 14), price=None, load=10.0):
     idx = delivery_day_intervals(d)
     n = len(idx)
     p = np.array(price if price is not None else [80 + 40 * np.sin(i / 3) for i in range(n)], dtype=float)
@@ -103,3 +103,17 @@ def test_unit_conversion_energy_cost(sc):
     base = baseline_schedule(inp, s2)
     # 1000 kW * 24 h = 24 MWh * 100 EUR/MWh = 2400 EUR
     assert abs(base.costs.energy_eur - 2400.0) < 1e-9
+
+
+def test_negative_base_load_feasible_and_no_battery_export(sc):
+    """ETA base load is net of CHP and can be negative (D-21)."""
+    idx = delivery_day_intervals(date(2025, 1, 15))
+    base = np.array([-5.0 if h < 6 else 12.0 for h in range(24)])
+    price = np.array([200.0 if h < 6 else 50.0 for h in range(24)])  # tempting to discharge into export
+    inp = ProblemInputs(index=idx, base_load_kw=base, price_eur_mwh=price)
+    status, opt, _ = solve(inp, sc)
+    assert status == SolveStatus.OPTIMAL
+    for i, b in zip(opt.intervals, base):
+        assert i.grid_import_kw >= min(0.0, b) - 1e-6
+    checks = validate_schedule(opt, inp, sc)
+    assert all(c.passed for c in checks), [c for c in checks if not c.passed]

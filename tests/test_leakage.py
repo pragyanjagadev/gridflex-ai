@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from gridflex.data.synthetic import synthetic_load
+from synthetic_data import synthetic_load
 from gridflex.forecasting.features import build_features, last_available_start
 from gridflex.timeutils import default_origin_for, delivery_day_intervals
 

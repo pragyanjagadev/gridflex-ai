@@ -3,17 +3,18 @@
 Industrial next-day energy forecasting and scheduling assistant — **decision support only**
 (no machine actuation, no market bidding). Implements the *v1.1 Consolidated Scope & Decision Record*.
 
-> ⚠️ Ships with a clearly-labelled **synthetic development dataset** so everything runs today.
-> Per DR §7, run Phase 0 on the real ETA + SMARD files before freezing `schemas.py` (marked PROVISIONAL).
+Runs on **real data**: ETA Research Factory LV main-board load (TU Darmstadt, TUdatalib `tudatalib/4840`, CC BY 4.0)
+and SMARD DE-LU day-ahead prices (Bundesnetzagentur | SMARD.de, CC BY 4.0), stored in one SQLite database.
 
-See **[docs/REVIEW.md](docs/REVIEW.md)** for the engineering review of the scope document and proposed decisions D-12…D-20.
+- [docs/REVIEW.md](docs/REVIEW.md) — engineering review of the scope + decisions D-12…D-24
+- [docs/DATA_PROFILE.md](docs/DATA_PROFILE.md) — Phase 0 profiling report on the real files
 
 ## Quick start
 ```bash
 make install      # uv venv (Python 3.12) + deps
-make test         # 37 tests: leakage, DST, MILP, validator, price mode, agent, API
-make profile      # Phase 0 profiling report -> data/reports/
-make backtest     # rolling-origin demand backtest vs naive baselines
+make data         # download (MD5-verified) -> ingest -> profile -> train/test tables -> train models (~15 s)
+make test         # 52 tests: leakage triggers, splits, DST, MILP, validator, price mode, agent, API
+make backtest     # rolling-origin demand backtest (complements the fixed holdout)
 make api          # FastAPI on :8000  (header X-API-Key: dev-key-eta)
 make ui           # Streamlit UI
 ```
@@ -26,10 +27,14 @@ src/gridflex/
   config.py            scenario config (all assets = scenario assumptions)
   timeutils.py         UTC interval-start; 23/24/25-hour delivery days (D-12)
   schemas.py           Pydantic contracts (PROVISIONAL until Phase 0)
-  data/                synthetic | eta | smard loaders, quality, Phase 0 profiler, Parquet+DuckDB store
+  db.py                SQLite schema: raw -> clean -> train/test/predictions -> models/evaluations -> runs
+  pipeline.py          download -> ingest -> profile/gate -> datasets -> train/evaluate
+  data/                eta | smard loaders, ingest, repository, quality, Phase 0 profiler
   forecasting/
     features.py        origin-anchored features; truncate-then-compute => no post-origin leakage
     demand.py          persistence, seasonal-naive, HistGradientBoosting direct model
+    datasets.py        chronological split + materialised demand/price train & test tables
+    registry.py        fit on *_train, score on *_test, store artefacts/metrics/holdout predictions
     backtest.py        rolling-origin evaluation: MAE/RMSE overall, by lead, by hour, skill score
     price.py           pre-publication price benchmark (history + calendar only)
     price_mode.py      forecast | actual | unavailable; live vs backtest availability (D-15)
@@ -54,11 +59,17 @@ src/gridflex/
 | GET | `/v1/runs`, `/v1/runs/{id}/ex-post` | run history; re-cost with actual load & prices |
 | POST | `/v1/chat` `{"message": "..."}` | constrained analyst |
 
-## Plugging in real data (Phase 0)
-1. Download the ETA main-board dataset (TU Darmstadt, CC BY 4.0) and edit `DEFAULT_COLUMNS` in `data/eta.py`.
-2. `python scripts/phase0_profile.py --eta eta.csv --eta-tz <tz> --fetch-smard` (or `--smard smard.csv`).
-3. Resolve every open question in `data/reports/profiling_report.md`.
-4. Re-run with `--write-clean`; the service picks up the real data automatically.
-5. Review/freeze `schemas.py`, record decisions in the DR change log.
+## SQLite layout (`data/gridflex.sqlite`)
+| Layer | Tables |
+|---|---|
+| Raw (as received) | `source_files` (MD5, licence), `raw_eta_load`, `raw_smard_price`, `raw_production_schedule` |
+| Clean | `load_observations` (explicit gap rows + `quality_flag`), `price_observations` (`product_kind`), `weather_observations` (`forecast_eligible=0`), view `aligned_hourly` |
+| Forecasting | `split_definitions`, `demand_train`, `demand_test`, `price_train`, `price_test` (leakage triggers), `demand_predictions`, `price_predictions` (`holdout`/`backtest`/`live`) |
+| Models | `models` (artefact BLOB, `is_active`), `evaluations` (overall / by lead / by local hour, train vs test) |
+| App | `optimisation_runs` |
+
+Example: `sqlite3 data/gridflex.sqlite "select m.kind, e.partition, round(e.mae,2) from evaluations e join models m using(model_id) where grouping='overall'"`
+
+The UI/API only serve **test-window** delivery dates (2025-03-01 → 2025-05-25); training-period dates are rejected as in-sample.
 
 All savings are **scenario-estimated** against the defined baseline, not realised customer savings.

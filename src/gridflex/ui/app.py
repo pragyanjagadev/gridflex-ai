@@ -13,7 +13,8 @@ from plotly.subplots import make_subplots
 
 from gridflex.agent.graph import run_agent
 from gridflex.schemas import ChatRequest, FactoryContext
-from gridflex.services import GridFlexService
+from gridflex.data.repository import DataNotLoadedError
+from gridflex.services import GridFlexService, ModelNotTrainedError
 from gridflex.timeutils import local_time_on
 
 st.set_page_config(page_title="GridFlex AI", layout="wide")
@@ -24,7 +25,12 @@ def service() -> GridFlexService:
     return GridFlexService()
 
 
-svc = service()
+try:
+    svc = service()
+    _ = svc.available_delivery_dates()
+except (DataNotLoadedError, ModelNotTrainedError) as e:
+    st.error(f"{e}. Run `make data` to download, ingest, build train/test datasets and train models.")
+    st.stop()
 # POC: identity comes from server-side config, not from user input (DR §6.1)
 ctx = FactoryContext(tenant_id=svc.scenario.tenant_id, factory_id=svc.scenario.factory_id)
 
@@ -32,12 +38,16 @@ st.title("GridFlex AI — next-day energy planning")
 st.caption("Decision support only. No machine actuation or market bidding. "
            "Savings are scenario-estimated against a defined baseline, not realised savings.")
 if svc.load_prov.dataset_kind == "synthetic":
-    st.warning("Running on the SYNTHETIC development dataset. Replace with ETA + SMARD data after Phase 0.")
+    st.error("SYNTHETIC test data loaded - results are not ETA/market results.")
+else:
+    st.caption("Data: ETA Research Factory LV main board (TU Darmstadt, CC BY 4.0) · SMARD DE-LU day-ahead "
+               "(Bundesnetzagentur | SMARD.de, CC BY 4.0). Base load is net of on-site CHP and can be negative.")
 
 days = svc.available_delivery_dates()
 with st.sidebar:
     st.header("Run")
-    delivery = st.date_input("Delivery date", value=days[len(days) // 2], min_value=days[40], max_value=days[-1])
+    delivery = st.date_input("Delivery date (out-of-sample test window)", value=days[len(days) // 2],
+                             min_value=days[0], max_value=days[-1])
     timing = st.radio("Decision time", ["D-1 10:00 (before price publication)", "D-1 14:00 (after publication)"])
     base_load = st.radio("Base load", ["forecast", "actual"], help="'actual' = perfect-information benchmark")
     run = st.button("Run plan", type="primary")
@@ -50,7 +60,7 @@ if run:
         st.session_state["result"] = svc.optimise(ctx, delivery, decided_at, base_load)
         st.session_state["fc"] = svc.demand_forecast(ctx, delivery)
 
-tab_plan, tab_chat, tab_assume = st.tabs(["Plan", "Analyst chat", "Assumptions & data"])
+tab_plan, tab_fc, tab_chat, tab_assume = st.tabs(["Plan", "Forecast models", "Analyst chat", "Assumptions & data"])
 
 with tab_plan:
     r = st.session_state.get("result")
@@ -103,6 +113,27 @@ with tab_plan:
                 e2.metric("Ex-post savings", f"€{ep['ex_post_savings_eur']:.2f}")
                 e3.metric("Ex-post cap violations (optimised)", ep["optimised"]["cap_violations"])
         st.warning("Human review and approval required. This tool does not actuate equipment.")
+
+with tab_fc:
+    st.caption("Models are fitted on the *_train tables only and scored on the physically separate *_test tables.")
+    st.dataframe(svc.db.query("SELECT split_id, target, train_first_delivery, train_last_delivery, test_first_delivery, "
+                              "test_last_delivery, train_target_end_utc, test_origin_start_utc FROM split_definitions"),
+                 hide_index=True, width="stretch")
+    ev = svc.db.query("SELECT m.target, m.kind, m.model_version, m.is_active, e.partition, e.mae, e.rmse, e.n "
+                      "FROM evaluations e JOIN models m USING(model_id) WHERE e.grouping='overall' "
+                      "ORDER BY m.target, e.partition DESC, e.mae")
+    st.dataframe(ev.style.format({"mae": "{:.2f}", "rmse": "{:.2f}"}), hide_index=True, width="stretch")
+    tgt = st.radio("Target", ["demand", "price"], horizontal=True)
+    lead = svc.db.query("SELECT m.kind, CAST(e.group_key AS REAL) lead, e.mae FROM evaluations e JOIN models m USING(model_id) "
+                        "WHERE m.target=? AND e.partition='test' AND e.grouping='lead_hours' ORDER BY lead", (tgt,))
+    st.plotly_chart(go.Figure([go.Scatter(x=g["lead"], y=g["mae"], name=k) for k, g in lead.groupby("kind")])
+                    .update_layout(title=f"Test MAE by lead time ({tgt})", xaxis_title="lead (h)", height=320), width="stretch")
+    hp = svc.db.query("SELECT p.target_local, p.yhat, p.y_actual FROM " + tgt + "_predictions p JOIN models m USING(model_id) "
+                      "WHERE p.mode='holdout' AND m.is_active=1 AND p.delivery_date=? ORDER BY p.target_utc", (str(delivery),))
+    if not hp.empty:
+        st.plotly_chart(go.Figure([go.Scatter(x=hp["target_local"], y=hp["y_actual"], name="actual"),
+                                   go.Scatter(x=hp["target_local"], y=hp["yhat"], name="holdout forecast")])
+                        .update_layout(title=f"Holdout forecast vs actual, {delivery}", height=320), width="stretch")
 
 with tab_chat:
     st.caption("Constrained analyst: one typed tool per question; numbers checked against tool output.")

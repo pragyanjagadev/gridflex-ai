@@ -172,3 +172,21 @@ profiling report.
 | D-18 | Peak penalty applies above `billing_peak_to_date_kw`. |
 | D-19 | Infeasible base load vs cap returns a typed status, not a solver error. |
 | D-20 | LLM optional; deterministic templated explanations are the fallback. |
+
+---
+
+## Addendum (5 Dec 2026): real data + SQLite — decisions D-21 … D-24
+
+| ID | Previous | Change | Evidence / reason | Impact |
+|---|---|---|---|---|
+| D-21 | No export (`grid ≥ 0`) | Battery/flex may not push net position below `min(0, base_load)`; net position settled at spot | ETA main board is net of CHP: 1,023 negative hours make `grid ≥ 0` infeasible | MILP, validator, ex-post |
+| D-22 | DR §6: data in CSV/Parquet/DuckDB, SQLite for app state | **Single SQLite database** for raw, clean, forecasting datasets, predictions, models and runs; raw source files kept immutable on disk with MD5 | Requested by product owner; data volume ≈ 13k h fits SQLite comfortably; one transactional store simplifies provenance | Parquet/DuckDB dependencies removed |
+| D-23 | Rolling-origin only | Fixed chronological split materialised as physically separate `*_train` / `*_test` tables + `*_predictions`; SQLite triggers reject leaking rows; rolling-origin kept as a complementary backtest | Reproducible, auditable model evaluation; UI/API serve only out-of-sample (test-window) dates | New tables, registry, in-sample guard |
+| D-24 | Scenario sized for synthetic data | Scenario re-sized to measured ETA load (see DATA_PROFILE.md F3) | Old 260 kW cap and 40 kW loads were meaningless against a 7.7 kW mean | configs/scenario.yaml |
+
+Senior-engineer notes on the SQLite choice:
+- **Good fit**: single file, ACID, zero-ops, foreign keys + CHECK + triggers give *enforced* data contracts, which Parquet cannot.
+- **Watch**: SQLite is single-writer — fine for this monolith, not for concurrent multi-factory ingestion (v1.3 → Postgres; the schema ports unchanged).
+- **Don't duplicate observations into train/test**. The split tables hold *materialised feature rows* (origin, target, features, label) keyed by `split_id`, while observations live once in `load_observations`. That keeps a single source of truth and makes each training set reproducible.
+- **Model selection**: the active model is fixed by design (`gbm`), not chosen by test score — picking by test MAE would leak the test set into model selection. Add a validation fold inside train before tuning hyper-parameters.
+- **Model artefacts** are pickled into SQLite BLOBs written only by the registry; never load BLOBs from an untrusted database.

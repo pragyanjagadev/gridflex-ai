@@ -2,7 +2,7 @@ from datetime import date
 
 import pandas as pd
 
-from gridflex.data.synthetic import synthetic_prices
+from synthetic_data import synthetic_prices
 from gridflex.forecasting.price import price_features
 from gridflex.forecasting.price_mode import select_price_mode
 from gridflex.schemas import PriceMode

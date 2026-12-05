@@ -13,7 +13,8 @@ from gridflex.agent.graph import run_agent
 from gridflex.config import Settings
 from gridflex.schemas import (ChatRequest, ChatResponse, DemandForecast, FactoryContext, OptimisationResult,
                               PriceSeries)
-from gridflex.services import GridFlexService, get_service
+from gridflex.data.repository import DataNotLoadedError
+from gridflex.services import GridFlexService, ModelNotTrainedError, get_service
 
 app = FastAPI(title="GridFlex AI", version=__version__,
               description="Decision support only - no machine actuation, no market bidding.")
@@ -43,6 +44,8 @@ def _ts(v: datetime | None) -> pd.Timestamp | None:
 def _guard(fn):
     try:
         return fn()
+    except (DataNotLoadedError, ModelNotTrainedError) as e:
+        raise HTTPException(503, f"{e}")
     except PermissionError as e:
         raise HTTPException(403, str(e))
     except ValueError as e:
@@ -77,6 +80,23 @@ def optimise(delivery_date: date, decided_at: datetime | None = None, base_load:
     if base_load not in ("forecast", "actual"):
         raise HTTPException(422, "base_load must be 'forecast' or 'actual'")
     return _guard(lambda: svc.optimise(ctx, delivery_date, _ts(decided_at), base_load))
+
+
+@app.get("/v1/forecast/splits")
+def splits(ctx: FactoryContext = Depends(resolve_context), svc: GridFlexService = Depends(get_service)) -> list[dict]:
+    return svc.db.query("SELECT * FROM split_definitions WHERE tenant_id=? AND factory_id=?",
+                        (ctx.tenant_id, ctx.factory_id)).to_dict("records")
+
+
+@app.get("/v1/forecast/evaluations")
+def evaluations(grouping: str = "overall", ctx: FactoryContext = Depends(resolve_context),
+                svc: GridFlexService = Depends(get_service)) -> list[dict]:
+    if grouping not in ("overall", "lead_hours", "local_hour"):
+        raise HTTPException(422, "grouping must be overall|lead_hours|local_hour")
+    return svc.db.query("SELECT m.target, m.kind, m.model_id, m.is_active, e.partition, e.group_key, e.mae, e.rmse, e.n "
+                        "FROM evaluations e JOIN models m USING(model_id) JOIN split_definitions s ON s.split_id=m.split_id "
+                        "WHERE e.grouping=? AND s.tenant_id=? AND s.factory_id=?",
+                        (grouping, ctx.tenant_id, ctx.factory_id)).to_dict("records")
 
 
 @app.get("/v1/runs")

@@ -55,32 +55,31 @@ def price_features(prices: pd.Series, delivery: date, origin: pd.Timestamp,
     return pd.DataFrame(rows, index=targets)
 
 
-class PriceForecaster:
-    version = "price-hgb-history-calendar-v1"
+class PriceNaiveModel:
+    """Same local hour of the latest published day."""
+    version = "price-naive-last-day-v1"
 
-    def __init__(self, assumed_local: str = "12:57", origin_local: str = "10:00"):
-        self.assumed_local = assumed_local
-        self.origin_local = origin_local
-        self.model = HistGradientBoostingRegressor(max_iter=200, learning_rate=0.05, random_state=0)
-        self.fitted = False
-
-    def fit(self, prices: pd.Series, days: list[date]) -> "PriceForecaster":
-        frames = []
-        for d in days:
-            origin = local_time_on(d - pd.Timedelta(days=1), self.origin_local)
-            try:
-                X = price_features(prices, d, origin, self.assumed_local)
-            except (ValueError, IndexError, KeyError):
-                continue
-            X["y"] = prices.reindex(X.index).to_numpy()
-            frames.append(X)
-        rows = pd.concat(frames).dropna(subset=["y"])
-        self.model.fit(rows[PRICE_FEATURES], rows["y"])
-        self.fitted = True
+    def fit(self, rows: pd.DataFrame) -> "PriceNaiveModel":
         return self
 
-    def predict(self, prices: pd.Series, delivery: date, origin: pd.Timestamp) -> pd.Series:
-        X = price_features(prices, delivery, origin, self.assumed_local)
-        if not self.fitted:  # naive fallback: last published day same hour
-            return X["p_last_day_same_hour"].fillna(X["p_last_day_mean"])
-        return pd.Series(self.model.predict(X[PRICE_FEATURES]), index=X.index)
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        return X["p_last_day_same_hour"].fillna(X["p_last_day_mean"]).to_numpy()
+
+
+class PriceGBMModel:
+    """Transparent history + calendar benchmark (no fundamentals, DR §4.4)."""
+    version = "price-hgb-history-calendar-v1"
+
+    def __init__(self, random_state: int = 0):
+        self.model = HistGradientBoostingRegressor(max_iter=200, learning_rate=0.05, random_state=random_state)
+
+    def fit(self, rows: pd.DataFrame) -> "PriceGBMModel":
+        rows = rows.dropna(subset=["y"])
+        self.model.fit(rows[PRICE_FEATURES], rows["y"])
+        return self
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        return self.model.predict(X[PRICE_FEATURES])
+
+
+PRICE_MODELS = {"naive": PriceNaiveModel, "gbm": PriceGBMModel}

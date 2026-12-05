@@ -46,7 +46,9 @@ def validate_schedule(r: ScheduleResult, inp: ProblemInputs, sc: ScenarioConfig)
     add("import_cap", np.all(a["grid"] <= sc.site.import_cap_kw + TOL),
         f"peak {a['grid'].max():.2f} kW vs cap {sc.site.import_cap_kw} kW")
     if not sc.site.allow_export:
-        add("no_export", np.all(a["grid"] >= -TOL), f"min {a['grid'].min():.3f} kW")
+        floor = np.minimum(0.0, a["base"])
+        add("no_added_export", np.all(a["grid"] >= floor - TOL),
+            f"net grid never below measured base export (min margin {np.min(a['grid'] - floor):.3f} kW)")
 
     for fl in sc.flexible_loads:
         f = a["flex"][fl.name]
