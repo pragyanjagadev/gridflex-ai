@@ -55,10 +55,13 @@ class GBMDirectModel:
     Fitted only on training rows (DR §4.3: encoders/stats fit on training data only).
     """
     version = "hgb-direct-v1"
+    DEFAULT_PARAMS = {"max_iter": 300, "learning_rate": 0.05, "max_leaf_nodes": 31,
+                      "min_samples_leaf": 20, "l2_regularization": 1.0}
 
-    def __init__(self, random_state: int = 0):
+    def __init__(self, random_state: int = 0, params: dict | None = None):
+        self.params = {**self.DEFAULT_PARAMS, **(params or {})}
         self.model = HistGradientBoostingRegressor(
-            max_iter=300, learning_rate=0.05, max_leaf_nodes=31, l2_regularization=1.0,
+            **self.params,
             categorical_features=[FEATURE_COLUMNS.index(c) for c in ("hour", "dow", "month")],
             random_state=random_state)
 

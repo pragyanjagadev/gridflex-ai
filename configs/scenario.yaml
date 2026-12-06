@@ -61,6 +61,7 @@ forecast:
     first_delivery: 2024-06-01              # >= 7 days after data start for weekly lag features
     test_first_delivery: 2025-03-01         # ~9 months train / ~3 months test
     last_delivery: 2025-05-25               # last complete local day in the v1 file
+    validation_weeks: 8                     # tuning fold = last 8 weeks of train; test untouched
 
 solver:
   backend: SCIP

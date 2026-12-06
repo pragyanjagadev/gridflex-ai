@@ -190,3 +190,26 @@ Senior-engineer notes on the SQLite choice:
 - **Don't duplicate observations into train/test**. The split tables hold *materialised feature rows* (origin, target, features, label) keyed by `split_id`, while observations live once in `load_observations`. That keeps a single source of truth and makes each training set reproducible.
 - **Model selection**: the active model is fixed by design (`gbm`), not chosen by test score — picking by test MAE would leak the test set into model selection. Add a validation fold inside train before tuning hyper-parameters.
 - **Model artefacts** are pickled into SQLite BLOBs written only by the registry; never load BLOBs from an untrusted database.
+
+## Addendum (6 Dec 2026): EDA, error diagnostics, validation fold, D-25
+
+| ID | Decision | Evidence |
+|---|---|---|
+| D-25 | GBM hyper-parameters are chosen on a chronological validation fold = last 8 weeks of the training window (2025-01-03 → 2025-02-27), with the same label-end embargo as the outer split. The winner is refit on full train and scored on test once. Trials are kept in `tuning_trials`; `tuning.py` never reads `*_test` (enforced by test). | `forecasting/tuning.py`, `tests/test_tuning.py`, `data/reports/tuning_report.json` |
+
+**Findings** (`make analyze` → `data/reports/eda/`):
+
+* **ACF:** lag 1 = 0.85, but it falls to ≈0.02 at lag 36. The minimum inside the 14–37 h lead band is 0.018 at lag 36, and the band maximum is 0.55 at lag 24. Lag 168 = 0.57. The load at the origin carries almost no signal at the delivery leads. Same-hour daily and weekly lags carry the signal, so the `same_hour_recent_day` and `same_hour_prev_week` features are justified.
+* **Hour × weekday:** a working-day profile with a 06:00 ramp and a midday plateau of 11–15 kW. Weekends run at 3–5 kW. The 8 holidays look like Sundays, which justifies `is_holiday`.
+* **Temperature** (observed, descriptive only): r ≈ 0.49–0.63. Below 0 °C, net load is mostly negative because the CHP runs. Weather forecasts have high potential value in v2.0, but only with vintage (as-issued) forecasts.
+* **Prices:** a midday trough in Apr–Aug (≈10–29 €/MWh at 12:00). The evening peak is highest in Nov–Mar. Negative hours by season: Spring 223, Summer 213, Autumn 76, Winter 22. They are concentrated 10:00–17:00.
+* **Errors:**
+  * The worst leads are 23–28 h, i.e. local 09:00–14:00 on the delivery day, where the working-day ramp is.
+  * By month, GBM test MAE is 4.04 / 3.66 / 4.30 for Mar / Apr / May.
+  * May bias is −1.8 kW: the model under-forecasts the spring ramp, because no spring is in training (Jun–Aug 2024 is the only warm period).
+* **Tuning outcome:** the selected configuration is shallower and more regularised (7 leaves, min_samples_leaf 80, L2 10).
+  * Fit/validation MAE moved from 1.58/4.04 to 2.54/3.92, so overfitting shrank.
+  * Test MAE did not improve: 3.98 vs 3.93 for the old defaults (computed post hoc, diagnostic only).
+  * The spring gap is distribution shift, not variance; hyper-parameters cannot fix it.
+  * Next levers: more history (a second spring), level and trend features (e.g. a 28-day rolling mean), and v2.0 weather.
+  * Price GBM: test MAE improved from 21.2 to 20.7 €/MWh.

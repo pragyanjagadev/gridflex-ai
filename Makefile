@@ -6,7 +6,9 @@ data:          ## download (checksum-verified) -> ingest -> profile -> train/tes
 	$(PY) scripts/build_data.py
 data-offline:
 	$(PY) scripts/build_data.py --offline
-backtest:      ## rolling-origin backtest (complements the fixed holdout)
+backanalyze:       ## EDA + error diagnostics -> data/reports/eda/ (run after data + backtest)
+	$(PY) scripts/analyze.py
+test:      ## rolling-origin backtest (complements the fixed holdout)
 	$(PY) scripts/backtest_demand.py
 test:
 	$(PY) -m pytest -q

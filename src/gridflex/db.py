@@ -242,6 +242,22 @@ CREATE TABLE IF NOT EXISTS evaluations (
     PRIMARY KEY (model_id, partition, grouping, group_key)
 );
 
+-- Hyper-parameter search on a validation fold carved from the END of the training window (D-25).
+-- The test partition is never read while these rows are produced.
+CREATE TABLE IF NOT EXISTS tuning_trials (
+    split_id         TEXT NOT NULL REFERENCES split_definitions(split_id),
+    target           TEXT NOT NULL,
+    kind             TEXT NOT NULL,
+    trial_id         TEXT NOT NULL,
+    params_json      TEXT NOT NULL,
+    fit_first_delivery TEXT NOT NULL, fit_last_delivery TEXT NOT NULL,
+    val_first_delivery TEXT NOT NULL, val_last_delivery TEXT NOT NULL,
+    fit_mae          REAL, val_mae REAL, val_rmse REAL, val_n INTEGER,
+    selected         INTEGER NOT NULL DEFAULT 0,
+    created_at_utc   TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (split_id, kind, trial_id)
+);
+
 -- ---------- application state ----------
 CREATE TABLE IF NOT EXISTS optimisation_runs (
     run_id TEXT PRIMARY KEY, tenant_id TEXT, factory_id TEXT, scenario_id TEXT,

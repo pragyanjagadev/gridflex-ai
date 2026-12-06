@@ -33,7 +33,9 @@ def _evaluate(db: Database, model_id: str, split_id: str, part: str, df: pd.Data
     return {"mae": rows[0][2], "rmse": rows[0][3], "n": rows[0][4]}
 
 
-def train_and_evaluate(db: Database, target: str, split_id: str, fingerprint: str | None = None) -> dict:
+def train_and_evaluate(db: Database, target: str, split_id: str, fingerprint: str | None = None,
+                       params: dict[str, dict] | None = None) -> dict:
+    """`params` maps model kind -> hyper-parameters chosen on the validation fold (tuning.py), never on test."""
     models = DEMAND_MODELS if target == "demand" else PRICE_MODELS
     fver = FEATURE_VERSION if target == "demand" else PRICE_FEATURE_VERSION
     train = read_partition(db, target, "train", split_id)
@@ -44,9 +46,11 @@ def train_and_evaluate(db: Database, target: str, split_id: str, fingerprint: st
         con.execute(f"DELETE FROM {target}_predictions WHERE split_id=? AND mode='holdout'", (split_id,))
         con.execute("DELETE FROM evaluations WHERE split_id=?", (split_id,))
         con.execute("DELETE FROM models WHERE split_id=?", (split_id,))
-    report = {"split_id": split_id, "train_rows": len(train), "test_rows": len(test), "models": {}}
+    report = {"split_id": split_id, "train_rows": len(train), "test_rows": len(test), "models": {},
+              "params": params or {}}
     for kind, cls in models.items():
-        model = cls().fit(train)
+        p = (params or {}).get(kind)
+        model = (cls(params=p) if p else cls()).fit(train)
         model_id = f"{target}-{kind}-{uuid.uuid4().hex[:8]}"
         db.insert_df("models", pd.DataFrame([{
             "model_id": model_id, "target": target, "kind": kind, "model_version": model.version,

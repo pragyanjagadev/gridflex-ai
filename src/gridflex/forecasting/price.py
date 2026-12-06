@@ -70,8 +70,12 @@ class PriceGBMModel:
     """Transparent history + calendar benchmark (no fundamentals, DR §4.4)."""
     version = "price-hgb-history-calendar-v1"
 
-    def __init__(self, random_state: int = 0):
-        self.model = HistGradientBoostingRegressor(max_iter=200, learning_rate=0.05, random_state=random_state)
+    DEFAULT_PARAMS = {"max_iter": 200, "learning_rate": 0.05, "max_leaf_nodes": 31,
+                      "min_samples_leaf": 20, "l2_regularization": 0.0}
+
+    def __init__(self, random_state: int = 0, params: dict | None = None):
+        self.params = {**self.DEFAULT_PARAMS, **(params or {})}
+        self.model = HistGradientBoostingRegressor(**self.params, random_state=random_state)
 
     def fit(self, rows: pd.DataFrame) -> "PriceGBMModel":
         rows = rows.dropna(subset=["y"])

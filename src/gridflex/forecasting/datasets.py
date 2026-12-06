@@ -50,6 +50,7 @@ def _register_split(db: Database, split_id: str, target: str, tenant_id: str, fa
         con.execute(f"DELETE FROM {target}_predictions WHERE split_id=?", (split_id,))
         con.execute("DELETE FROM evaluations WHERE split_id=?", (split_id,))
         con.execute("DELETE FROM models WHERE split_id=?", (split_id,))
+        con.execute("DELETE FROM tuning_trials WHERE split_id=?", (split_id,))
         con.execute("DELETE FROM split_definitions WHERE split_id=?", (split_id,))
         con.execute("INSERT INTO split_definitions (split_id, target, tenant_id, factory_id, feature_version, "
                     "train_first_delivery, train_last_delivery, test_first_delivery, test_last_delivery, "

@@ -77,6 +77,7 @@ class SplitConfig(BaseModel):
     first_delivery: date
     test_first_delivery: date
     last_delivery: date
+    validation_weeks: int = Field(default=8, ge=2)  # inner fold at the end of train, for tuning only
 
     @model_validator(mode="after")
     def _order(self) -> "SplitConfig":
