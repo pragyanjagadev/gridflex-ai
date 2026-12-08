@@ -16,7 +16,7 @@ dependencies = [
 [project.optional-dependencies]
 ui = ["streamlit>=1.35", "plotly>=5.20"]
 agent = ["langgraph>=0.2"]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "statsmodels>=0.14"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
